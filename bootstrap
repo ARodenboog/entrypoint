@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+#
+# Bootstrap a fresh Debian or Ubuntu machine:
+#   1. install git and the GitHub CLI (gh), from GitHub's official apt repository
+#   2. log in to GitHub (browser/device flow) and create + upload an SSH key for this machine
+#   3. clone your private setup repo and run its install.sh
+#
+# Usage: ./bootstrap <owner/private-repo> [destination]
+#   e.g. ./bootstrap ARodenboog/dotfiles ~/personal
+
+set -euo pipefail
+
+REPO="${1:-}"
+DEST="${2:-$HOME/personal}"
+
+if [[ -z "$REPO" ]]; then
+  echo "Usage: $0 <owner/private-repo> [destination]" >&2
+  exit 1
+fi
+
+# --- Check we're on Debian, Ubuntu, or a derivative of either -----------------
+. /etc/os-release
+case " ${ID:-} ${ID_LIKE:-} " in
+  *" debian "* | *" ubuntu "*) echo "==> Detected ${PRETTY_NAME:-$ID}" ;;
+  *)
+    echo "Unsupported OS '${PRETTY_NAME:-unknown}'. This script supports Debian and Ubuntu." >&2
+    exit 1
+    ;;
+esac
+
+# Use sudo unless we're already root.
+SUDO=""
+if [[ $EUID -ne 0 ]]; then
+  SUDO="sudo"
+fi
+
+# --- Install packages ---------------------------------------------------------
+echo "==> Installing base packages"
+$SUDO apt-get update -y
+$SUDO apt-get install -y git curl ca-certificates openssh-client
+
+# Use GitHub's own apt repository: it ships the current gh on every Debian and
+# Ubuntu release (the distro packages lag behind, and Ubuntu needs 'universe').
+if ! command -v gh >/dev/null; then
+  echo "==> Installing GitHub CLI"
+  KEYRING=/etc/apt/keyrings/githubcli-archive-keyring.gpg
+  $SUDO mkdir -p -m 755 /etc/apt/keyrings
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+    | $SUDO tee "$KEYRING" >/dev/null
+  $SUDO chmod go+r "$KEYRING"
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=$KEYRING] https://cli.github.com/packages stable main" \
+    | $SUDO tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+  $SUDO apt-get update -y
+  $SUDO apt-get install -y gh
+fi
+
+# --- Log in to GitHub ---------------------------------------------------------
+echo "==> Logging in to GitHub"
+if gh auth status --hostname github.com >/dev/null 2>&1; then
+  echo "Already logged in, skipping."
+else
+  # Choose "Generate a new SSH key" when prompted: each machine gets its own key.
+  gh auth login --hostname github.com --git-protocol ssh --web
+fi
+
+# Trust GitHub's SSH host keys, fetched over authenticated HTTPS,
+# so the first clone doesn't stop at an unverified host-key prompt.
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+if ! ssh-keygen -F github.com >/dev/null 2>&1; then
+  gh api meta --jq '.ssh_keys[]' | sed 's/^/github.com /' >> "$HOME/.ssh/known_hosts"
+fi
+
+# --- Get the private repo and hand over to it ---------------------------------
+echo "==> Getting $REPO into $DEST"
+if [[ -d "$DEST/.git" ]]; then
+  git -C "$DEST" pull --ff-only
+else
+  gh repo clone "$REPO" "$DEST"
+fi
+
+if [[ -f "$DEST/install.sh" ]]; then
+  echo "==> Running $DEST/install.sh"
+  cd "$DEST"
+  bash ./install.sh
+else
+  echo "No install.sh in $DEST; nothing more to run. Done."
+fi
